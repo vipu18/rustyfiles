@@ -1,0 +1,118 @@
+name: Arch Linux package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/arch/**'
+      - '.github/workflows/arch.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+  pull_request:
+    paths:
+      - 'packaging/arch/**'
+      - '.github/workflows/arch.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-package-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build x86_64 .pkg.tar.zst
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 90
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - name: Install tools and libraries
+        run: |
+          pacman -Syu --noconfirm --needed git rust clang pkgconf \
+            libxcb libxkbcommon libxkbcommon-x11 freetype2 fontconfig \
+            vulkan-icd-loader vulkan-swrast wayland libglvnd ttf-dejavu
+
+      - uses: actions/checkout@v4
+
+      - name: Build package as an unprivileged user
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd --create-home builder
+          mkdir -p dist
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          # The official package extension is explicit, regardless of makepkg defaults.
+          cd packaging/arch
+          runuser -u builder -- env PKGDEST="$GITHUB_WORKSPACE/dist" \
+            PKGEXT=.pkg.tar.zst CARGO_BUILD_JOBS=4 makepkg --force --noconfirm
+          cd "$GITHUB_WORKSPACE"
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify package and install it in the build container
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(dist/rustyfiles-*.pkg.tar.zst)
+          test "${#packages[@]}" -eq 1
+          pacman -Qip "${packages[0]}"
+          pacman -Qlp "${packages[0]}"
+          pacman -U --noconfirm "${packages[0]}"
+          test -x /usr/bin/rustyfiles
+          test -f /usr/share/applications/rustyfiles.desktop
+          ldd /usr/bin/rustyfiles | tee /tmp/rustyfiles-ldd.txt
+          if grep -q 'not found' /tmp/rustyfiles-ldd.txt; then exit 1; fi
+          cd dist
+          sha256sum *.pkg.tar.zst > SHA256SUMS
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rustyfiles-arch-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish Arch package to GitHub Releases
+    needs: build
+    if: github.repository == 'vipu18/rustyfiles' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rustyfiles-arch-x86_64
+          path: dist
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          # A commit-specific tag avoids overwriting a build from a different revision.
+          tag="arch-v${VERSION}-${GITHUB_SHA:0:7}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" *.pkg.tar.zst SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            flags=()
+            if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$tag" *.pkg.tar.zst SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" "${flags[@]}" \
+              --title "RustyFiles $VERSION (Arch Linux)" \
+              --notes 'Unofficial Arch Linux / CachyOS x86_64 package built from this fork. Install with `sudo pacman -U ./rustyfiles-*.pkg.tar.zst`. Linux support is experimental.'
+          fi
